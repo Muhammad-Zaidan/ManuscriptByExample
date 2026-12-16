@@ -522,7 +522,9 @@ function renderPreview(data) {
   if (!data) return;
   $("#previewNote").textContent = data.neutral
     ? "Belum ada contoh format: struktur ditampilkan dengan gaya netral."
-    : "Klik paragraf untuk mengubah perannya. Pratinjau ini perkiraan; PDF asli tersedia di langkah 3.";
+    : state.formats.pdf?.available
+      ? "Klik paragraf untuk mengubah perannya. Pratinjau ini perkiraan; PDF asli tersedia di langkah 3."
+      : "Klik paragraf untuk mengubah perannya. Pratinjau ini perkiraan; untuk PDF, pakai Cetak / simpan PDF di langkah 3.";
 
   const pg = data.page;
   const pageW = pg.width * CM, pageH = pg.height * CM;
