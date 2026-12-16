@@ -89,9 +89,15 @@ def _overrides(raw):
     return {int(k): v for k, v in (raw or {}).items() if v in ROLES}
 
 
+# Di hosting serverless (mis. Vercel) disk tidak bertahan dan tiap permintaan bisa ditangani
+# instance berbeda: pustaka format disimpan di browser, dan browser mengunggah ulang berkas
+# bila server menjawab "kedaluwarsa".
+SERVERLESS = bool(os.environ.get("VERCEL") or os.environ.get("CETAKAN_SERVERLESS"))
+
+
 @app.get("/api/info")
 def info():
-    return {"version": __version__, "roles": ROLES,
+    return {"version": __version__, "roles": ROLES, "library": "browser" if SERVERLESS else "server",
             "formats": {k: {"label": v[0], "available": available().get(k, False)} for k, v in FORMATS.items()}}
 
 
@@ -141,8 +147,8 @@ def _block_json(i, b):
 def upload_content(text: str = Form(""), merge_lines: bool = Form(False), template_id: str = Form(""),
                    skip_front: bool = Form(False), file: UploadFile | None = File(None)):
     avail = None
-    if template_id and templates.get(template_id) is not None:
-        avail = set(analyze(Document(BytesIO(templates.get(template_id)))).styles)
+    if template_id:
+        avail = set(analyze(Document(BytesIO(_template(template_id)))).styles)
     if file is not None and file.filename:
         data = _read_docx(file, "naskah")
         try:

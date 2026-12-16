@@ -27,6 +27,14 @@ docker build -t cetakan .
 docker run -p 8000:8000 cetakan
 ```
 
+### Vercel (gratis, tanpa kartu)
+Impor repo ini di vercel.com/new tanpa pengaturan tambahan. `vercel.json` mengarahkan semua permintaan ke `api/index.py` (FastAPI sebagai fungsi serverless). Di sana:
+
+- Tidak ada LibreOffice, jadi ekspor PDF/ODT/RTF dan masukan .doc/.odt/.rtf tidak tersedia. Tombol PDF berubah menjadi **Cetak / simpan PDF** dari pratinjau lewat browser.
+- Format tersimpan disimpan di browser masing-masing (localStorage), bukan di server.
+- Server tidak menyimpan apa pun di antara permintaan; kalau contoh/naskah "kedaluwarsa", browser mengunggah ulang otomatis.
+- Batas unggahan sekitar 4 MB per berkas (batas Vercel).
+
 > **Untuk ekspor PDF/ODT/RTF**, pasang [LibreOffice](https://www.libreoffice.org/download/) (gratis). Cetakan menemukannya secara otomatis. Format Word, HTML, Markdown, LaTeX, EPUB, dan teks bisa langsung dipakai tanpa LibreOffice.
 
 ---

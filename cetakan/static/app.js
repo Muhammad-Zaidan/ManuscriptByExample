@@ -9,6 +9,9 @@ const state = {
   formats: {},
   format: "docx",
   tpl: null,            // { id, name, data, overrides }
+  tplFile: null,        // berkas contoh asli, untuk diunggah ulang bila server lupa
+  libMode: "server",    // "server" (disk server) atau "browser" (hosting serverless)
+  library: [],
   content: null,        // { id, blocks, warnings }
   mode: "text",
   docFile: null,
@@ -45,7 +48,10 @@ async function api(path, opts = {}) {
   const res = await fetch(path, opts);
   if (!res.ok) {
     let detail = res.statusText;
-    try { detail = (await res.json()).detail || detail; } catch { /* bukan JSON */ }
+    try { detail = (await res.json()).detail || detail; } catch {
+      // bukan JSON, mis. batas ukuran unggahan di hosting serverless (sekitar 4,5 MB)
+      if (res.status === 413) detail = "Berkas terlalu besar untuk server ini (maksimal sekitar 4 MB). Coba berkas yang lebih kecil, atau tempel teksnya saja.";
+    }
     throw new Error(detail);
   }
   return res;
@@ -122,11 +128,10 @@ async function uploadTemplate(file) {
   setStatus(/\.pdf$/i.test(file.name)
     ? '<span class="spinner"></span>Membaca tata letak PDF dan mempelajari formatnya…'
     : '<span class="spinner"></span>Mempelajari format contoh…');
-  const fd = new FormData();
-  fd.append("file", file);
   try {
-    const data = await (await api("/api/template", { method: "POST", body: fd })).json();
+    const data = await sendTemplate(file);
     state.tpl = { id: data.template_id, name: file.name, data, overrides: {} };
+    state.tplFile = file;
     $("#saveName").value = file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ");
     renderTemplate();
     renderLibrary();
@@ -134,6 +139,33 @@ async function uploadTemplate(file) {
     await parseContent();
   } catch (e) {
     setStatus(esc(e.message), "err");
+  }
+}
+
+async function sendTemplate(file) {
+  const fd = new FormData();
+  fd.append("file", file);
+  return (await api("/api/template", { method: "POST", body: fd })).json();
+}
+
+// Di hosting serverless, contoh dan naskah yang diunggah bisa hilang dari memori server
+// (instance baru, atau instance lain yang menjawab). Kalau server menjawab "kedaluwarsa",
+// unggah ulang diam-diam lalu ulangi permintaannya.
+function isExpired(e) { return /kedaluwarsa/.test(e.message || ""); }
+
+async function resync() {
+  if (!state.tpl || !state.tplFile) throw new Error("Contoh format sudah kedaluwarsa di server. Unggah ulang berkas contoh.");
+  const data = await sendTemplate(state.tplFile);
+  state.tpl.id = data.template_id;
+  if (state.content && hasInput()) state.content.id = (await sendContent()).content_id;
+}
+
+async function withResync(fn) {
+  for (let attempt = 0; ; attempt++) {
+    try { return await fn(); } catch (e) {
+      if (attempt >= 2 || !isExpired(e) || !state.tplFile) throw e;
+      await resync();
+    }
   }
 }
 
@@ -193,7 +225,7 @@ function renderTemplate() {
 async function changeTemplateRole(i, role) {
   state.tpl.overrides[i] = role;
   try {
-    const data = await (await postJSON(`/api/template/${state.tpl.id}/roles`, { overrides: state.tpl.overrides })).json();
+    const data = await withResync(async () => (await postJSON(`/api/template/${state.tpl.id}/roles`, { overrides: state.tpl.overrides })).json());
     state.tpl.data = data;
     const open = $("#tplInspect").open;
     const scroll = $("#tplParas").scrollTop;
@@ -209,10 +241,61 @@ async function changeTemplateRole(i, role) {
 // ---------------------------------------------------------------------------
 // pustaka format tersimpan
 // ---------------------------------------------------------------------------
+// Pustaka di browser (hosting serverless): daftar di localStorage, berkas contoh asli disimpan
+// sebagai data URL dan diunggah ulang saat dipakai.
+const browserLib = {
+  list() { try { return JSON.parse(store.get("library") || "[]"); } catch { return []; } },
+  write(list) { localStorage.setItem("cetakan.library", JSON.stringify(list)); },
+  async save(name) {
+    const file = state.tplFile;
+    if (!file) throw new Error("Berkas contoh tidak ada di browser ini. Unggah ulang contohnya dulu.");
+    const dataUrl = await new Promise((ok, fail) => {
+      const r = new FileReader();
+      r.onload = () => ok(r.result);
+      r.onerror = () => fail(new Error("Berkas contoh tidak dapat dibaca."));
+      r.readAsDataURL(file);
+    });
+    const id = state.tpl.id;
+    const list = this.list().filter((e) => e.id !== id);
+    list.unshift({ id, name, file: file.name, overrides: { ...state.tpl.overrides }, saved: Math.floor(Date.now() / 1000) });
+    try {
+      localStorage.setItem("cetakan.libfile." + id, dataUrl);
+      this.write(list);
+    } catch {
+      throw new Error("Penyimpanan browser penuh. Hapus format lain dulu, lalu coba lagi.");
+    }
+    return list;
+  },
+  remove(f) {
+    const list = this.list().filter((e) => e.id !== f.id);
+    try { localStorage.removeItem("cetakan.libfile." + f.id); this.write(list); } catch { /* abaikan */ }
+    return list;
+  },
+  async use(f) {
+    const dataUrl = store.get("libfile." + f.id);
+    if (!dataUrl) throw new Error("Format tersimpan tidak ditemukan di browser ini.");
+    const file = new File([await (await fetch(dataUrl)).blob()], f.file || "contoh.docx");
+    const overrides = f.overrides || {};
+    for (let attempt = 0; ; attempt++) {
+      try {
+        let data = await sendTemplate(file);
+        if (Object.keys(overrides).length)
+          data = await (await postJSON(`/api/template/${data.template_id}/roles`, { overrides })).json();
+        return { data: { ...data, name: f.name, overrides }, file };
+      } catch (e) {
+        if (attempt >= 2 || !isExpired(e)) throw e;
+      }
+    }
+  },
+};
+
 async function loadLibrary() {
-  try {
-    state.library = (await (await api("/api/library")).json()).formats;
-  } catch { state.library = []; }
+  if (state.libMode === "browser") state.library = browserLib.list();
+  else {
+    try {
+      state.library = (await (await api("/api/library")).json()).formats;
+    } catch { state.library = []; }
+  }
   renderLibrary();
 }
 
@@ -236,8 +319,11 @@ function renderLibrary() {
 async function useFormat(f) {
   setStatus('<span class="spinner"></span>Memuat format…');
   try {
-    const data = await (await api(`/api/library/${f.id}/use`, { method: "POST" })).json();
+    let data, file = null;
+    if (state.libMode === "browser") ({ data, file } = await browserLib.use(f));
+    else data = await (await api(`/api/library/${f.id}/use`, { method: "POST" })).json();
     state.tpl = { id: data.template_id, name: data.name, data, overrides: data.overrides || {} };
+    state.tplFile = file;
     $("#saveName").value = data.name;
     renderTemplate();
     renderLibrary();
@@ -253,12 +339,15 @@ async function saveFormat(ev) {
   if (!state.tpl) return;
   const name = $("#saveName").value.trim() || state.tpl.name;
   try {
-    const data = await (await postJSON("/api/library", { template_id: state.tpl.id, name, overrides: state.tpl.overrides })).json();
-    state.library = data.formats;
+    if (state.libMode === "browser") state.library = await browserLib.save(name);
+    else {
+      const data = await withResync(async () => (await postJSON("/api/library", { template_id: state.tpl.id, name, overrides: state.tpl.overrides })).json());
+      state.library = data.formats;
+    }
     state.tpl.name = name;
     $("#tplName").textContent = name;
     renderLibrary();
-    setStatus(`Format <b>${esc(name)}</b> disimpan. Lain kali tinggal klik namanya.`, "ok");
+    setStatus(`Format <b>${esc(name)}</b> disimpan${state.libMode === "browser" ? " di browser ini" : ""}. Lain kali tinggal klik namanya.`, "ok");
   } catch (e) {
     setStatus(esc(e.message), "err");
   }
@@ -267,8 +356,11 @@ async function saveFormat(ev) {
 async function deleteFormat(f) {
   if (!confirm(`Hapus format “${f.name}”?`)) return;
   try {
-    const res = await api(`/api/library/${f.id}`, { method: "DELETE" });
-    state.library = (await res.json()).formats;
+    if (state.libMode === "browser") state.library = browserLib.remove(f);
+    else {
+      const res = await api(`/api/library/${f.id}`, { method: "DELETE" });
+      state.library = (await res.json()).formats;
+    }
     renderLibrary();
   } catch (e) {
     setStatus(esc(e.message), "err");
@@ -290,26 +382,29 @@ async function parseContent() {
     return;
   }
   const seq = ++state.seq;
-  const fd = new FormData();
-  if (state.tpl) fd.append("template_id", state.tpl.id);
-  if (state.mode === "file") {
-    fd.append("file", state.docFile);
-    fd.append("skip_front", $("#skipFront").checked ? "true" : "false");
-    if (/\.pdf$/i.test(state.docFile.name) && !state.content)
-      setStatus('<span class="spinner"></span>Membaca tata letak PDF naskah…');
-  }
-  else {
-    fd.append("text", $("#text").value);
-    fd.append("merge_lines", $("#mergeLines").checked ? "true" : "false");
-  }
+  if (state.mode === "file" && /\.pdf$/i.test(state.docFile.name) && !state.content)
+    setStatus('<span class="spinner"></span>Membaca tata letak PDF naskah…');
   try {
-    const data = await (await api("/api/content", { method: "POST", body: fd })).json();
+    const data = await withResync(sendContent);
     if (seq !== state.seq) return;
     state.content = { id: data.content_id, blocks: data.blocks, warnings: data.warnings };
     await refreshPreview(seq);
   } catch (e) {
     if (seq === state.seq) handleError(e);
   }
+}
+
+async function sendContent() {
+  const fd = new FormData();
+  if (state.tpl) fd.append("template_id", state.tpl.id);
+  if (state.mode === "file") {
+    fd.append("file", state.docFile);
+    fd.append("skip_front", $("#skipFront").checked ? "true" : "false");
+  } else {
+    fd.append("text", $("#text").value);
+    fd.append("merge_lines", $("#mergeLines").checked ? "true" : "false");
+  }
+  return (await api("/api/content", { method: "POST", body: fd })).json();
 }
 
 function roleMap() {
@@ -337,7 +432,7 @@ async function refreshPreview(seq = ++state.seq) {
     return;
   }
   try {
-    const data = await (await postJSON("/api/preview", request("docx"))).json();
+    const data = await withResync(async () => (await postJSON("/api/preview", request("docx"))).json());
     if (seq !== state.seq) return;
     renderPreview(data);
     const warns = [...new Set([...(state.content.warnings || []), ...(data.warnings || [])])];
@@ -604,7 +699,7 @@ function renderFormats() {
 function updateButtons() {
   const ready = !!(state.tpl && hasInput());
   $("#downloadBtn").disabled = !ready;
-  $("#pdfBtn").disabled = !ready || !state.formats.pdf?.available;
+  $("#pdfBtn").disabled = !ready;
   const f = state.formats[state.format];
   $("#downloadBtn").textContent = `Unduh ${f ? f.label.replace(/ \(.+\)/, "") : ""}`.trim();
 }
@@ -612,8 +707,7 @@ function updateButtons() {
 async function produce(format, inline = false) {
   if (!state.content) await parseContent();
   if (!state.content || !state.tpl) return null;
-  const body = { ...request(format), inline };
-  const res = await postJSON("/api/generate", body);
+  const res = await withResync(() => postJSON("/api/generate", { ...request(format), inline }));
   const blob = await res.blob();
   let name = "hasil-cetakan." + format;
   const cd = res.headers.get("Content-Disposition") || "";
@@ -650,7 +744,17 @@ async function download() {
   }
 }
 
+function pdfLabel() {
+  return state.formats.pdf?.available ? "Lihat PDF asli" : "Cetak / simpan PDF";
+}
+
 async function showPdf() {
+  // Tanpa LibreOffice di server (mis. hosting gratis), cetak pratinjau lewat browser.
+  if (!state.formats.pdf?.available) {
+    if (!$("#pages .page")) return;
+    window.print();
+    return;
+  }
   const btn = $("#pdfBtn");
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span>Menyusun PDF…';
@@ -666,7 +770,7 @@ async function showPdf() {
   } catch (e) {
     handleError(e);
   } finally {
-    btn.textContent = "Lihat PDF asli";
+    btn.textContent = pdfLabel();
     updateButtons();
   }
 }
@@ -708,6 +812,7 @@ async function init() {
     const info = await (await api("/api/info")).json();
     state.roles = info.roles;
     state.formats = info.formats;
+    state.libMode = info.library === "browser" ? "browser" : "server";
   } catch (e) {
     setStatus("Server tidak dapat dihubungi: " + esc(e.message), "err");
     return;
@@ -715,6 +820,9 @@ async function init() {
   const saved = store.get("format");
   if (saved && state.formats[saved]?.available) state.format = saved;
   renderFormats();
+  $("#pdfBtn").textContent = pdfLabel();
+  if (!state.formats.pdf?.available)
+    $("#pdfBtn").title = "PDF dibuat dari pratinjau lewat dialog cetak browser (pilih “Simpan sebagai PDF”). Hasil Word tetap yang paling presisi.";
 
   wireDrop($("#tplDrop"), $("#tplFile"), uploadTemplate);
   $("#tplChange").addEventListener("click", () => $("#tplFile").click());

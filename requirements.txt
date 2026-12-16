@@ -4,6 +4,7 @@ fastapi>=0.110
 uvicorn>=0.29
 python-multipart>=0.0.9
 # membaca PDF sebagai contoh/naskah
-pymupdf>=1.24
+# <2: versi 2.x menarik onnxruntime dkk. (ratusan MB), terlalu besar untuk fungsi serverless
+pymupdf>=1.24,<2
 # membawa Pandoc sendiri, untuk ekspor HTML / Markdown / LaTeX / EPUB / teks
 pypandoc_binary>=1.13
